@@ -63,7 +63,7 @@
 ### 方式一：普通用户（推荐，免安装 Python）
 前往 [GitHub Releases](https://github.com/1978472/FoldPDF/releases/latest) 下载：
 - **`FoldPDF_v2.0.1_Setup.exe`**：双击一键安装向导，自动配置桌面与开始菜单快捷方式（附带一键卸载脚本）。
-- **`FoldPDF_v2.0.1_绿色单文件版.exe`**：绿色单文件便携版，无需解压、无需附属文件夹，拖到任何位置双击即可运行。
+- **`FoldPDF_v2.0.1_Portable.exe`**：绿色单文件便携版，无需解压、无需附属文件夹，拖到任何位置双击即可运行。
 
 ### 方式二：开发者源码运行
 ```bash
