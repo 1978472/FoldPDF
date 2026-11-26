@@ -1,0 +1,13 @@
+vendor/
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+*.lnk
+*.cmd
+settings.json
+_ocr_temp.pdf
+.DS_Store
+Thumbs.db
