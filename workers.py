@@ -1,6 +1,9 @@
 """后台异步工作线程：Windows OCR 识别与 PDF ⇄ DOCX 高保真双向转换。"""
+import gc
 import io
+import os
 import re
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -138,13 +141,25 @@ def convert_pdf_to_docx(src_path: str, dst_path: str):
         '</w:document>'
     )
 
-    with zipfile.ZipFile(dst_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
-        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
-        zf.writestr("word/_rels/document.xml.rels", doc_rels.encode("utf-8"))
-        zf.writestr("word/document.xml", document_xml.encode("utf-8"))
-        for arcname, data in media_files:
-            zf.writestr(arcname, data)
+    dst_file = Path(dst_path).resolve()
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dst_file.parent, suffix=".docx.tmp", delete=False) as tmp_fh:
+        tmp_path = Path(tmp_fh.name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+            zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
+            zf.writestr("word/_rels/document.xml.rels", doc_rels.encode("utf-8"))
+            zf.writestr("word/document.xml", document_xml.encode("utf-8"))
+            for arcname, data in media_files:
+                zf.writestr(arcname, data)
+        os.replace(tmp_path, dst_file)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 class OcrWorker(QThread):
@@ -175,14 +190,7 @@ class OcrWorker(QThread):
                         break
                     self.progress.emit(idx, total, f"正在识别第 {page_no + 1} 页（{idx}/{total}）…")
                     page = doc[page_no]
-                    if page.rotation:
-                        with pdf.open() as flat:
-                            flat.insert_pdf(doc, from_page=page_no, to_page=page_no)
-                            flat_page = flat[0]
-                            flat_page.remove_rotation()
-                            targets = scan_targets(flat_page, self.language)
-                    else:
-                        targets = scan_targets(page, self.language)
+                    targets = scan_targets(page, self.language)
                     self.page_done.emit(page_no, targets)
                     completed += 1
             self.finished_all.emit(completed)
@@ -222,35 +230,78 @@ class ConvertWorker(QThread):
             self.failed.emit(f"PDF 转 Word 失败：{exc}")
 
     def _run_docx_to_pdf(self):
-        import pythoncom
-        import win32com.client
-
         word = None
         doc = None
-        pythoncom.CoInitialize()
+        pythoncom = None
+        com_inited = False
         try:
-            self.progress.emit("正在调用 Word 引擎高保真导出为 PDF（保留书签）…")
-            word = win32com.client.DispatchEx("Word.Application")
+            try:
+                import pythoncom as _pythoncom
+                import win32com.client
+                pythoncom = _pythoncom
+            except ImportError as exc:
+                raise RuntimeError(
+                    "当前环境缺少 pywin32 组件，无法调用本机 Word/WPS 引擎进行转换。"
+                ) from exc
+
+            pythoncom.CoInitialize()
+            com_inited = True
+            self.progress.emit("正在调用 Word / WPS 引擎高保真导出为 PDF（保留书签）…")
+
+            last_err = None
+            for prog_id in ("Word.Application", "Kwps.Application", "KWPS.Application"):
+                try:
+                    word = win32com.client.DispatchEx(prog_id)
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    word = None
+
+            if word is None:
+                raise RuntimeError(
+                    "未检测到可用的 Microsoft Word 或 WPS Office，请安装其中之一后再使用 Word 转 PDF 功能。"
+                ) from last_err
+
             word.Visible = False
-            word.DisplayAlerts = 0
+            try:
+                word.DisplayAlerts = 0
+            except Exception:
+                pass
             try:
                 word.AutomationSecurity = 3
             except Exception:
                 pass
 
-            doc = word.Documents.Open(
-                self.src_path,
-                ConfirmConversions=False,
-                ReadOnly=True,
-                AddToRecentFiles=False,
-            )
-            doc.ExportAsFixedFormat(
-                OutputFileName=self.dst_path,
-                ExportFormat=17,
-                OpenAfterExport=False,
-                OptimizeFor=0,
-                CreateBookmarks=1,
-            )
+            try:
+                doc = word.Documents.Open(
+                    self.src_path,
+                    ConfirmConversions=False,
+                    ReadOnly=True,
+                    AddToRecentFiles=False,
+                    PasswordDocument="",
+                    Visible=False,
+                    OpenAndRepair=False,
+                    NoEncodingDialog=True,
+                )
+            except TypeError:
+                doc = word.Documents.Open(
+                    self.src_path,
+                    ConfirmConversions=False,
+                    ReadOnly=True,
+                    AddToRecentFiles=False,
+                )
+
+            try:
+                doc.ExportAsFixedFormat(
+                    OutputFileName=self.dst_path,
+                    ExportFormat=17,
+                    OpenAfterExport=False,
+                    OptimizeFor=0,
+                    CreateBookmarks=1,
+                )
+            except Exception:
+                doc.ExportAsFixedFormat(self.dst_path, 17)
+
             if not Path(self.dst_path).is_file() or Path(self.dst_path).stat().st_size == 0:
                 raise RuntimeError("转换完成但未生成有效 PDF 文件。")
             self.succeeded.emit(self.dst_path)
@@ -259,12 +310,24 @@ class ConvertWorker(QThread):
         finally:
             if doc is not None:
                 try:
-                    doc.Close(SaveChanges=False)
+                    doc.Close(SaveChanges=0)
                 except Exception:
                     pass
+                doc = None
             if word is not None:
                 try:
-                    word.Quit(SaveChanges=False)
+                    if hasattr(word, "NormalTemplate"):
+                        word.NormalTemplate.Saved = True
                 except Exception:
                     pass
-            pythoncom.CoUninitialize()
+                try:
+                    word.Quit(SaveChanges=0)
+                except Exception:
+                    pass
+                word = None
+            gc.collect()
+            if com_inited and pythoncom is not None:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass

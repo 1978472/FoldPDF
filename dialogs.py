@@ -97,6 +97,13 @@ class SearchDialog(QDialog):
         literal = r"\s+".join(re.escape(piece) for piece in re.split(r"\s+", q))
         return re.compile(literal, 0 if self.case_check.isChecked() else re.IGNORECASE)
 
+    def reset_results(self):
+        self.tree.clear()
+        self.hits = []
+        self.feedback.setText("文档已更新，请重新点击“查找”。")
+        if hasattr(self.editor, "clear_search_highlight"):
+            self.editor.clear_search_highlight()
+
     def refresh(self):
         pat = self._pattern()
         self.tree.clear()
@@ -109,6 +116,9 @@ class SearchDialog(QDialog):
         self.feedback.setText(f"共找到 {total_matches} 处匹配（{len(self.hits)} 个文字对象）")
         if self.tree.topLevelItemCount() > 0:
             self.tree.setCurrentItem(self.tree.topLevelItem(0))
+            self.locate()
+        elif hasattr(self.editor, "clear_search_highlight"):
+            self.editor.clear_search_highlight()
 
     def locate(self):
         item = self.tree.currentItem()
@@ -136,6 +146,9 @@ class SearchDialog(QDialog):
             if not item:
                 return
             idx = item.data(0, Qt.ItemDataRole.UserRole)
+            if idx is None or not (0 <= idx < len(self.hits)):
+                self.refresh()
+                return
             key = self.hits[idx][:2]
             hits = [h for h in latest if h[:2] == key]
 
@@ -147,6 +160,16 @@ class SearchDialog(QDialog):
         if changes and self.editor.commit_text_changes(changes):
             self.editor.show_search_hit(changes[0][0], changes[0][2])
         self.refresh()
+
+    def reject(self):
+        if hasattr(self.editor, "clear_search_highlight"):
+            self.editor.clear_search_highlight()
+        super().reject()
+
+    def closeEvent(self, event):
+        if hasattr(self.editor, "clear_search_highlight"):
+            self.editor.clear_search_highlight()
+        super().closeEvent(event)
 
 
 class ConvertDialog(QDialog):
@@ -302,6 +325,22 @@ class ConvertDialog(QDialog):
     def _open_folder(self):
         if self.last_output and self.last_output.exists():
             os.startfile(str(self.last_output.parent))
+
+    def _is_running(self) -> bool:
+        return bool(self.worker and self.worker.isRunning())
+
+    def reject(self):
+        if self._is_running():
+            QMessageBox.information(self, "正在转换", "格式转换正在进行中，请等待完成后再关闭窗口。")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._is_running():
+            QMessageBox.information(self, "正在转换", "格式转换正在进行中，请等待完成后再关闭窗口。")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class ExportImagesDialog(QDialog):

@@ -285,6 +285,21 @@ def build_stylesheet(dark: bool) -> str:
         background-color: {c['bg_active']};
         color: {c['accent']};
     }}
+    QScrollArea#InspectorScroll, QScrollArea#InspectorScroll > QWidget > QWidget {{
+        background-color: transparent;
+        border: none;
+    }}
+    QSplitter::handle {{
+        background-color: {c['border']};
+    }}
+    QToolTip {{
+        background-color: {c['bg_panel']};
+        color: {c['text_primary']};
+        border: 1px solid {c['border_strong']};
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+    }}
     """
 
 

@@ -48,6 +48,7 @@ class TextTarget:
     quad: pdf.Quad | None = None
     placement: pdf.Rect | None = None
     centered: bool = False
+    align: str = "left"
     deleted: bool = False
 
 
@@ -147,48 +148,91 @@ def native_targets(page: pdf.Page) -> list[TextTarget]:
     return results
 
 
+def _sanitize_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+
+
+def _effective_align(target: TextTarget) -> str:
+    align = (getattr(target, "align", "left") or "left").lower()
+    if align not in ("left", "center", "right"):
+        align = "left"
+    if target.centered and align == "left":
+        return "center"
+    return align
+
+
 def scan_targets(page: pdf.Page, language: str) -> list[TextTarget]:
     """调用 Windows OCR 识别页面文字并采样周围底色。"""
+    script_path = RESOURCE_DIR / "windows_ocr.ps1"
+    if not script_path.is_file():
+        raise RuntimeError(f"缺少 OCR 脚本文件：{script_path}")
+
     visible = page.rect
-    scale = min(3.0, 3600.0 / max(visible.width, visible.height))
+    scale = min(3.0, 2400.0 / max(visible.width, visible.height))
     with tempfile.TemporaryDirectory() as directory:
         image = Path(directory) / "page.png"
         page.get_pixmap(matrix=pdf.Matrix(scale, scale), alpha=False, annots=False).save(image)
         powershell = WINDOWS / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         result_path = Path(directory) / "result.json"
-        result = subprocess.run(
-            [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             str(RESOURCE_DIR / "windows_ocr.ps1"), str(image), str(result_path), language],
-            capture_output=True, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        try:
+            result = subprocess.run(
+                [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 str(script_path), str(image), str(result_path), language],
+                capture_output=True, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Windows 文字识别超时，请稍后重试。") from exc
         if result.returncode:
-            raise RuntimeError("Windows 文字识别失败，请检查所选识别语言是否已安装。")
+            stderr_text = (result.stderr or b"").decode("utf-8", errors="ignore").strip()
+            if "OCR language unavailable" in stderr_text:
+                raise RuntimeError(f"所选 OCR 语言包（{language}）未安装，请在 Windows 语言设置中添加。")
+            detail = f"（{stderr_text.splitlines()[0][:120]}）" if stderr_text else ""
+            raise RuntimeError(f"Windows 文字识别失败，请检查所选识别语言是否已安装。{detail}")
         lines = json.loads(result_path.read_text(encoding="utf-8-sig"))
+
+    derot = page.derotation_matrix
+    p0 = pdf.Point(0.0, 0.0) * derot
+    p1 = pdf.Point(1.0, 0.0) * derot
+    dvec = p1 - p0
+    dlen = (dvec.x * dvec.x + dvec.y * dvec.y) ** 0.5 or 1.0
+    direction = (dvec.x / dlen, dvec.y / dlen)
+
     targets: list[TextTarget] = []
+    vboxes: list[pdf.Rect] = []
     for line in lines:
-        box = pdf.Rect(*(v / scale for v in line["Box"])) * page.derotation_matrix
-        text = re.sub(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])", "", line["Text"])
-        size = box.height * 0.93
-        baseline = box.y1 - box.height * 0.1
+        vbox = pdf.Rect(*(v / scale for v in line["Box"]))
+        box = vbox * derot
+        text = re.sub(
+            r"(?<=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]) +(?=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])",
+            "",
+            line["Text"],
+        )
+        size = vbox.height * 0.93
+        v_origin = pdf.Point(vbox.x0, vbox.y1 - vbox.height * 0.1)
+        origin = v_origin * derot
+        vboxes.append(vbox)
         targets.append(TextTarget(
             text=text,
             box=box,
-            origin=pdf.Point(box.x0, baseline),
+            origin=origin,
             size=size,
             color=(0.0, 0.0, 0.0),
             scanned=True,
+            ink_width=vbox.width,
+            direction=direction,
         ))
-    for target in targets:
-        box = target.box
-        pad = min(4.0, max(0.9, box.height * 0.20))
-        erase = box + (-pad, -pad, pad, pad)
-        for other in targets:
-            if other is target or other.box.x0 >= box.x1 or other.box.x1 <= box.x0:
+    for idx, target in enumerate(targets):
+        vbox = vboxes[idx]
+        pad = min(4.0, max(0.9, vbox.height * 0.20))
+        v_erase = vbox + (-pad, -pad, pad, pad)
+        for other_idx, other_vbox in enumerate(vboxes):
+            if other_idx == idx or other_vbox.x0 >= vbox.x1 or other_vbox.x1 <= vbox.x0:
                 continue
-            if other.box.y1 <= box.y0:
-                erase.y0 = max(erase.y0, (other.box.y1 + box.y0) / 2.0)
-            if other.box.y0 >= box.y1:
-                erase.y1 = min(erase.y1, (other.box.y0 + box.y1) / 2.0)
+            if other_vbox.y1 <= vbox.y0:
+                v_erase.y0 = max(v_erase.y0, (other_vbox.y1 + vbox.y0) / 2.0)
+            if other_vbox.y0 >= vbox.y1:
+                v_erase.y1 = min(v_erase.y1, (other_vbox.y0 + vbox.y1) / 2.0)
+        erase = v_erase * derot
         target.erase_box = erase
         target.bg_color = sample_background_color(page, erase)
     return targets
@@ -196,7 +240,7 @@ def scan_targets(page: pdf.Page, language: str) -> list[TextTarget]:
 
 def edit_font(page: pdf.Page, target: TextTarget, text: str) -> Match:
     """为目标文字选择或验证最匹配的字体。"""
-    clean_text = text.replace("\n", "")
+    clean_text = _sanitize_text(text).replace("\n", "")
     if target.font_override:
         font = file_font(target.font_override)
         match = Match(str(target.font_override), font.name, font, "手动字体", target.font_override)
@@ -216,14 +260,16 @@ def projected_bounds(corners, axis: pdf.Point) -> pdf.Rect:
 
 
 def text_layout(target: TextTarget, text: str, match: Match):
-    """计算文字排版尺寸、变换矩阵与各段绘制坐标（支持多行换行）。"""
+    """计算文字排版尺寸、变换矩阵与各段绘制坐标（支持多行换行与左/中/右对齐）。"""
+    text = _sanitize_text(text)
     lines = text.split("\n")
     single_line = len(lines) == 1
     first_line = lines[0]
 
+    orig_clean = _sanitize_text(target.text).replace("\n", " ")
     original_width = (
-        match.font.text_length(target.text.replace("\n", " "), fontsize=target.size)
-        if match.covers(target.text.replace("\n", " ")) else 0
+        match.font.text_length(orig_clean, fontsize=target.size)
+        if orig_clean and match.covers(orig_clean) else 0
     )
     stretch = target.ink_width / original_width if original_width and target.ink_width else 1.0
     vertical_scale = 1.0
@@ -236,7 +282,12 @@ def text_layout(target: TextTarget, text: str, match: Match):
     size = target.size * target.size_ratio
     axis = pdf.Point(*target.direction)
     cross = pdf.Point(-axis.y, axis.x)
-    available = target.box.width if target.scanned else target.ink_width
+    if target.ink_width > 0:
+        available = target.ink_width
+    else:
+        available = projected_bounds(
+            (target.box.tl, target.box.br, target.box.bl, target.box.tr), axis
+        ).width
     projected = None
     if target.placement:
         projected = projected_bounds(
@@ -244,9 +295,16 @@ def text_layout(target: TextTarget, text: str, match: Match):
         )
         available = projected.width
 
+    align = _effective_align(target)
+    use_box_layout = projected is not None
+
     max_line_width = max((match.font.text_length(line, fontsize=size) for line in lines), default=0.0)
-    if max_line_width and available and (not target.added or target.centered):
-        stretch = min(stretch, available / max_line_width)
+    if max_line_width and available:
+        if target.added and use_box_layout:
+            if not (single_line and align == "left"):
+                stretch = max(0.35, min(stretch, available / max_line_width))
+        elif not target.added:
+            stretch = max(0.35, min(stretch, available / max_line_width))
 
     origin = target.origin
     line_height = size * vertical_scale * 1.28
@@ -254,9 +312,16 @@ def text_layout(target: TextTarget, text: str, match: Match):
     dx, dy = target.direction
     matrix = pdf.Matrix(stretch * dx, -stretch * dy, vertical_scale * dy, vertical_scale * dx, 0, 0)
 
-    if single_line and target.size_ratio == 1 and len(first_line) == len(target.anchors) and not target.centered and all(
-        abs(match.font.glyph_advance(ord(old)) - match.font.glyph_advance(ord(new))) < 0.025
-        for old, new in zip(target.text, first_line)
+    if (
+        single_line
+        and target.size_ratio == 1
+        and len(first_line) == len(target.anchors)
+        and not use_box_layout
+        and not target.centered
+        and all(
+            abs(match.font.glyph_advance(ord(old)) - match.font.glyph_advance(ord(new))) < 0.025
+            for old, new in zip(target.text, first_line)
+        )
     ):
         chunks = list(zip(target.anchors, first_line))
         positions = [
@@ -271,14 +336,23 @@ def text_layout(target: TextTarget, text: str, match: Match):
         if not line_text:
             continue
         line_width = match.font.text_length(line_text, fontsize=size)
-        if target.centered and projected is not None:
-            occupied = line_width * stretch + max(0, len(line_text) - 1) * target.letter_spacing
-            x = projected.x0 + (projected.width - occupied) / 2.0
-            total_block_h = (total_lines - 1) * line_height
-            mid_y = (projected.y0 + projected.y1) / 2.0
-            baseline = mid_y - total_block_h / 2.0 + row_idx * line_height
-            baseline += (match.font.ascender + match.font.descender) * size * vertical_scale / 2.0
-            line_origin = axis * x + cross * baseline
+        occupied = line_width * stretch + max(0, len(line_text) - 1) * target.letter_spacing
+        if projected is not None:
+            if align == "center":
+                x = projected.x0 + (projected.width - occupied) / 2.0
+                total_block_h = (total_lines - 1) * line_height
+                mid_y = (projected.y0 + projected.y1) / 2.0
+                baseline = mid_y - total_block_h / 2.0 + row_idx * line_height
+                baseline += (match.font.ascender + match.font.descender) * size * vertical_scale / 2.0
+                line_origin = axis * x + cross * baseline
+            elif align == "right":
+                x = projected.x1 - occupied
+                baseline = projected.y0 + size * vertical_scale * 0.92 + row_idx * line_height
+                line_origin = axis * x + cross * baseline
+            else:
+                x = projected.x0
+                baseline = projected.y0 + size * vertical_scale * 0.92 + row_idx * line_height
+                line_origin = axis * x + cross * baseline
         else:
             line_origin = origin + cross * (row_idx * line_height)
 
@@ -432,13 +506,11 @@ def save_document_copy(
     inserted_images: dict[int, list[InsertedImage]] | None = None,
 ):
     """基于当前工作文档生成最终 PDF 副本并原子替换目标文件。"""
+    destination = Path(destination).resolve()
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         staged = Path(directory) / "edited.pdf"
-        with pdf.open() as output:
-            output.insert_pdf(source_doc)
-            toc = source_doc.get_toc(simple=False)
-            if toc:
-                output.set_toc(toc)
+        raw_bytes = source_doc.tobytes()
+        with pdf.open(stream=raw_bytes, filetype="pdf") as output:
             bake_to_doc(output, edits, image_edits, masks, inserted_images)
             if any(edits.values()):
                 output.subset_fonts()
@@ -469,19 +541,25 @@ def export_pages_as_images(
     image_edits = image_edits or {}
     masks = masks or {}
     inserted_images = inserted_images or {}
-    for page_no in page_indices:
-        with pdf.open() as tmp:
-            tmp.insert_pdf(doc, from_page=page_no, to_page=page_no)
-            page = tmp[0]
+    raw_bytes = doc.tobytes()
+    with pdf.open(stream=raw_bytes, filetype="pdf") as cloned:
+        if image_edits:
+            pending_images = dict(image_edits)
+            for page in cloned:
+                for xref, _ in image_frames(page):
+                    if xref in pending_images:
+                        page.replace_image(xref, stream=pending_images.pop(xref))
+                if not pending_images:
+                    break
+        for page_no in page_indices:
+            if not 0 <= page_no < cloned.page_count:
+                continue
+            page = cloned[page_no]
             page_edits = list(edits.get(page_no, {}).values())
             page_masks = masks.get(page_no, [])
             page_imgs = inserted_images.get(page_no, [])
             if page_edits or page_masks or page_imgs:
                 apply_edits(page, page_edits, page_masks, page_imgs)
-            if image_edits:
-                for xref, _ in image_frames(page):
-                    if xref in image_edits:
-                        page.replace_image(xref, stream=image_edits[xref])
             pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), alpha=False)
             ext = "jpg" if fmt.lower() in ("jpg", "jpeg") else "png"
             out_path = out_dir / f"{stem}_第{page_no + 1}页.{ext}"
@@ -519,17 +597,27 @@ def split_export_pages(
     image_edits = image_edits or {}
     masks = masks or {}
     inserted_images = inserted_images or {}
-    with pdf.open() as out:
-        for new_idx, old_idx in enumerate(page_indices):
-            out.insert_pdf(doc, from_page=old_idx, to_page=old_idx)
-            page = out[new_idx]
-            page_edits = list(edits.get(old_idx, {}).values())
-            page_masks = masks.get(old_idx, [])
-            page_imgs = inserted_images.get(old_idx, [])
-            if page_edits or page_masks or page_imgs:
-                apply_edits(page, page_edits, page_masks, page_imgs)
-            if image_edits:
+    raw_bytes = doc.tobytes()
+    with pdf.open(stream=raw_bytes, filetype="pdf") as cloned:
+        if image_edits:
+            pending_images = dict(image_edits)
+            for page in cloned:
                 for xref, _ in image_frames(page):
-                    if xref in image_edits:
-                        page.replace_image(xref, stream=image_edits[xref])
-        out.save(dest_path, garbage=3, deflate=True)
+                    if xref in pending_images:
+                        page.replace_image(xref, stream=pending_images.pop(xref))
+                if not pending_images:
+                    break
+        selected_pages = sorted({idx for idx in page_indices if 0 <= idx < cloned.page_count})
+        for pno in selected_pages:
+            page_edits = list(edits.get(pno, {}).values())
+            page_masks = masks.get(pno, [])
+            page_imgs = inserted_images.get(pno, [])
+            if page_edits or page_masks or page_imgs:
+                apply_edits(cloned[pno], page_edits, page_masks, page_imgs)
+        with pdf.open() as out:
+            for old_idx in page_indices:
+                if 0 <= old_idx < cloned.page_count:
+                    out.insert_pdf(cloned, from_page=old_idx, to_page=old_idx)
+            if any(edits.get(idx) for idx in selected_pages):
+                out.subset_fonts()
+            out.save(dest_path, garbage=3, deflate=True)

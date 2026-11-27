@@ -8,6 +8,7 @@ import pymupdf as pdf
 from PySide6.QtCore import QByteArray, QEvent, QSize, Qt
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QComboBox,
@@ -17,10 +18,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -60,6 +63,48 @@ SETTINGS_FILE = USER_DATA_DIR / "settings.json"
 MAX_RECENT = 8
 
 
+def _target_align(target: TextTarget) -> str:
+    align = getattr(target, "align", None)
+    if align in ("left", "center", "right"):
+        return align
+    return "center" if target.centered else "left"
+
+
+def _with_align(target: TextTarget, align: str) -> TextTarget:
+    align = align if align in ("left", "center", "right") else "left"
+    kwargs: dict = {"centered": align == "center"}
+    if "align" in TextTarget.__dataclass_fields__:
+        kwargs["align"] = align
+    return replace(target, **kwargs)
+
+
+def _make_draft_target(
+    box: pdf.Rect,
+    origin: pdf.Point,
+    size: float,
+    direction: tuple,
+    placement: pdf.Rect | None,
+    align: str = "left",
+) -> TextTarget:
+    align = align if align in ("left", "center", "right") else "left"
+    kwargs: dict = dict(
+        text="",
+        box=box,
+        origin=origin,
+        size=size,
+        color=(0.1, 0.14, 0.2),
+        opacity=1.0,
+        added=True,
+        font_name="MicrosoftYaHei",
+        direction=direction,
+        placement=placement,
+        centered=(align == "center"),
+    )
+    if "align" in TextTarget.__dataclass_fields__:
+        kwargs["align"] = align
+    return TextTarget(**kwargs)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -89,14 +134,15 @@ class MainWindow(QMainWindow):
         self.draft_target: TextTarget | None = None
         self.draft_text = ""
         self.draft_size = 11.0
+        self.draft_align = "left"
         self.search_dialog: SearchDialog | None = None
         self.ocr_worker: OcrWorker | None = None
-        self._space_compare_active = False
 
         self._build_ui()
         self._bind_shortcuts()
         self.apply_theme()
         self._refresh_recent_list()
+        self._update_toolbar_state()
 
     # -------------------- 设置持久化 --------------------
     def _load_settings(self) -> dict:
@@ -168,7 +214,7 @@ class MainWindow(QMainWindow):
         self.mode_buttons: dict[str, QToolButton] = {}
         for mode, label, icon_name, tip in (
             ("select", "选择", "select", "点选或拖拽页面文字，在右侧实时编辑"),
-            ("add", "加字", "add", "单击放置或拖框居中插入新文字"),
+            ("add", "加字", "add", "单击放置或拖框插入新文字（默认左对齐，可切换对齐方式）"),
             ("dimension", "标注", "dimension", "保留角度和尺寸线修改工程标注"),
             ("replace_image", "换图", "replace_image", "单击页面已有图片进行替换"),
             ("insert_image", "贴图", "insert_image", "拖出区域插入图片或透明签名"),
@@ -252,7 +298,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.hide()
         bb.addWidget(self.progress_bar)
 
-        self.btn_compare = self._tool_btn("对比原稿", "compare", self.toggle_compare, "查看原稿（或按住空格键临时对比）", checkable=True)
+        self.btn_compare = self._tool_btn("对比原稿", "compare", self.toggle_compare, "切换查看原稿与当前编辑效果", checkable=True)
         bb.addWidget(self.btn_compare)
         bb.addWidget(self._vsep())
 
@@ -359,12 +405,17 @@ class MainWindow(QMainWindow):
         p.target_moved.connect(self._on_target_moved)
         p.target_deleted.connect(self._on_target_deleted)
         p.add_clicked.connect(self._on_add_clicked)
+        p.draft_moved.connect(self._on_draft_moved)
+        p.draft_commit_requested.connect(self._commit_draft)
         p.sample_clicked.connect(self._on_sample_clicked)
         p.dimension_clicked.connect(self._on_dimension_clicked)
         p.replace_image_clicked.connect(self._on_replace_image)
         p.insert_image_dragged.connect(self._on_insert_image)
         p.mask_dragged.connect(self._on_mask_dragged)
         p.zoom_requested.connect(self.change_zoom)
+        p.page_step_requested.connect(self.navigate)
+        p.scale_changed.connect(lambda sc: self.zoom_label.setText(f"{sc:.0%}"))
+        p.render_warning.connect(lambda msg: self.status_label.setText(msg))
 
         self.inspector = InspectorPanel()
         self.inspector.edit_applied.connect(self._on_inspector_edit)
@@ -505,6 +556,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "无法打开文件", str(exc))
             return
 
+        self.inspector.cancel_pending()
         if self.doc:
             self.doc.close()
         self.doc = work
@@ -519,8 +571,11 @@ class MainWindow(QMainWindow):
         self.redo_history.clear()
         self.selected_index = None
         self.draft_target = None
+        self.draft_text = ""
+        self.draft_align = "left"
         self.dirty = False
         self.saved_signature = self._state_signature()
+        self._reset_search_dialog()
 
         self.doc_title_label.setText(path.name)
         self.setWindowTitle(f"{path.name} - 折角 PDF")
@@ -535,6 +590,7 @@ class MainWindow(QMainWindow):
     def save_as(self):
         if not self.doc or not self.source_path:
             return
+        self.inspector.flush_pending()
         if self.draft_target is not None and self.draft_text.strip():
             self._commit_draft()
         default_name = str(self.source_path.with_name(f"{self.source_path.stem}_已编辑.pdf"))
@@ -575,18 +631,23 @@ class MainWindow(QMainWindow):
         }
 
     def _restore_snapshot(self, snap: dict):
+        self.inspector.cancel_pending()
         if snap["doc_bytes"] is not None:
             if self.doc:
                 self.doc.close()
             self.doc = pdf.open(stream=snap["doc_bytes"], filetype="pdf")
             self.targets.clear()
             self.thumb_panel.load_document(self.doc, snap["page_no"])
+            self._reset_search_dialog()
         self.page_no = max(0, min(snap["page_no"], self.doc.page_count - 1)) if self.doc else 0
         self.edits = {k: v.copy() for k, v in snap["edits"].items()}
         self.image_edits = snap["image_edits"].copy()
         self.masks = {k: list(v) for k, v in snap["masks"].items()}
         self.inserted_images = {k: list(v) for k, v in snap["inserted_images"].items()}
         self.selected_index = None
+        self.draft_target = None
+        self.draft_text = ""
+        self.draft_align = "left"
         self.dirty = self._state_signature() != self.saved_signature
         self._refresh_all()
 
@@ -596,17 +657,34 @@ class MainWindow(QMainWindow):
         self.dirty = self._state_signature() != self.saved_signature
         self._update_toolbar_state()
 
+    def _delegate_focused_edit_undo(self, redo: bool = False) -> bool:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QPlainTextEdit, QLineEdit)):
+            (fw.redo if redo else fw.undo)()
+            return True
+        if isinstance(fw, QAbstractSpinBox) and fw.lineEdit() is not None:
+            le = fw.lineEdit()
+            (le.redo if redo else le.undo)()
+            return True
+        return False
+
     def undo(self):
+        if self._delegate_focused_edit_undo(redo=False):
+            return
         if not self.history:
             return
+        self.inspector.cancel_pending()
         cur = self._snapshot(include_doc=(self.history[-1]["doc_bytes"] is not None))
         self.redo_history.append(cur)
         self._restore_snapshot(self.history.pop())
         self.status_label.setText("已撤销上一步操作。")
 
     def redo(self):
+        if self._delegate_focused_edit_undo(redo=True):
+            return
         if not self.redo_history:
             return
+        self.inspector.cancel_pending()
         cur = self._snapshot(include_doc=(self.redo_history[-1]["doc_bytes"] is not None))
         self.history.append(cur)
         self._restore_snapshot(self.redo_history.pop())
@@ -629,7 +707,7 @@ class MainWindow(QMainWindow):
                 items.append((idx, target, text))
         return items
 
-    def _refresh_all(self):
+    def _refresh_all(self, sync_inspector: bool = True):
         if not self.doc:
             return
         items = self._text_items(self.page_no)
@@ -651,17 +729,24 @@ class MainWindow(QMainWindow):
         self.page_badge.setText(f"{self.page_no + 1} / {self.doc.page_count} 页")
         self.zoom_label.setText(f"{self.canvas_view.paper.scale:.0%}")
 
-        if self.draft_target is not None:
-            self.inspector.show_draft(self.draft_text, self.draft_size)
-        elif self.selected_index is not None:
-            found = next((it for it in items if it[0] == self.selected_index and not it[1].deleted), None)
-            if found:
-                self.inspector.show_target(*found)
+        if sync_inspector:
+            if self.draft_target is not None:
+                self.inspector.show_draft(
+                    self.draft_text,
+                    self.draft_size,
+                    self.draft_target.font_override,
+                    self.draft_target.color,
+                    align=_target_align(self.draft_target),
+                )
+            elif self.selected_index is not None:
+                found = next((it for it in items if it[0] == self.selected_index and not it[1].deleted), None)
+                if found:
+                    self.inspector.show_target(*found)
+                else:
+                    self.selected_index = None
+                    self.inspector.set_idle(f"本页共识别 {len(items)} 处可编辑文字。")
             else:
-                self.selected_index = None
-                self.inspector.set_idle(f"本页共识别 {len(items)} 处可编辑文字。")
-        else:
-            self.inspector.set_idle(f"本页共识别 {len(items)} 处可编辑文字。\n无文字的扫描件请点击顶部“OCR 识别”。")
+                self.inspector.set_idle(f"本页共识别 {len(items)} 处可编辑文字。\n无文字的扫描件请点击顶部“OCR 识别”。")
 
         self._update_toolbar_state()
 
@@ -682,7 +767,7 @@ class MainWindow(QMainWindow):
         self.canvas_view.paper.set_mode(mode)
         hints = {
             "select": "选择模式：单击文字在右侧实时编辑，直接拖动可调整位置。",
-            "add": "添加文字：单击放置起点，或拖出一个方框实现框内居中。",
+            "add": "添加文字：单击放置起点，或拖出方框插入文字（默认左对齐，右侧可切换左/中/右对齐）。",
             "sample": "吸取格式：单击页面现有文字，复制它的字体、字号与颜色。",
             "dimension": "工程标注：单击标注文字或数字，保留角度与尺寸线。",
             "replace_image": "替换图片：单击页面上的已有图片进行替换。",
@@ -701,12 +786,16 @@ class MainWindow(QMainWindow):
 
     # -------------------- 文字编辑回调 --------------------
     def _on_target_selected(self, payload):
+        self.inspector.flush_pending()
         if payload is None:
             self.selected_index = None
             self.inspector.set_idle()
         else:
             idx, target, text = payload
             self.selected_index = idx
+            items = dict((i, (t, txt)) for i, t, txt in self._text_items(self.page_no))
+            if idx in items:
+                target, text = items[idx]
             self.inspector.show_target(idx, target, text)
 
     def _focus_inspector_text(self):
@@ -729,7 +818,7 @@ class MainWindow(QMainWindow):
             opacity=opacity,
             deleted=False,
         )
-        self.commit_text_changes([(self.page_no, index, updated, new_text)])
+        self.commit_text_changes([(self.page_no, index, updated, new_text)], sync_inspector=False)
 
     def _on_target_moved(self, index: int, new_offset: tuple):
         items = dict((i, (t, txt)) for i, t, txt in self._text_items(self.page_no))
@@ -758,31 +847,33 @@ class MainWindow(QMainWindow):
             self._push_history(before)
             self._refresh_all()
 
-    def commit_text_changes(self, changes: list[tuple[int, int, TextTarget, str]]) -> bool:
+    def commit_text_changes(self, changes: list[tuple[int, int, TextTarget, str]], sync_inspector: bool = True) -> bool:
         before = self._snapshot()
         try:
             for pno, idx, target, text in changes:
                 if text and not target.deleted:
                     edit_font(self.doc[pno], target, text)
                 pe = self.edits.setdefault(pno, {})
-                if (
-                    (target.added and (not text or target.deleted))
-                    or (
-                        not target.added
-                        and not target.deleted
-                        and text == target.text
-                        and target.offset == (0.0, 0.0)
-                        and abs(target.size_ratio - 1.0) < 1e-4
-                        and not target.letter_spacing
-                        and not target.font_override
-                    )
-                ):
+                orig_list = self._current_targets(pno)
+                orig = orig_list[idx] if (not target.added and 0 <= idx < len(orig_list)) else None
+                unchanged_native = (
+                    orig is not None
+                    and not target.deleted
+                    and text == orig.text
+                    and target.offset == (0.0, 0.0)
+                    and abs(target.size_ratio - 1.0) < 1e-4
+                    and not target.letter_spacing
+                    and not target.font_override
+                    and target.color == orig.color
+                    and abs(target.opacity - orig.opacity) < 1e-4
+                )
+                if (target.added and (not text or target.deleted)) or unchanged_native:
                     pe.pop(idx, None)
                 else:
                     pe[idx] = (target, text)
                 if not pe:
                     self.edits.pop(pno, None)
-            self._refresh_all()
+            self._refresh_all(sync_inspector=sync_inspector)
         except Exception as exc:
             self._restore_snapshot(before)
             QMessageBox.warning(self, "无法应用文字修改", str(exc))
@@ -791,31 +882,35 @@ class MainWindow(QMainWindow):
         return True
 
     # -------------------- 添加文字草稿流 --------------------
-    def _on_add_clicked(self, rect: pdf.Rect, centered: bool):
+    def _on_add_clicked(self, rect: pdf.Rect, has_box: bool):
+        self.inspector.flush_pending()
         page = self.doc[self.page_no]
         direction = page.derotation_matrix
         axis = pdf.Point(1, 0) * direction - pdf.Point(0, 0) * direction
-        anchor = ((rect.tl + rect.br) / 2) if centered else rect.tl
+        cross = pdf.Point(-axis.y, axis.x)
+        if has_box:
+            anchor = rect.tl + cross * (self.draft_size * 0.92)
+        else:
+            anchor = rect.tl
         if self.draft_target is not None:
-            self.draft_target = replace(
+            align = self.draft_align if has_box else "left"
+            self.draft_align = align
+            updated = replace(
                 self.draft_target,
                 origin=anchor,
-                box=rect if centered else pdf.Rect(anchor, anchor),
-                placement=rect if centered else None,
-                centered=centered,
+                box=rect if has_box else pdf.Rect(anchor, anchor),
+                placement=rect if has_box else None,
             )
+            self.draft_target = _with_align(updated, align)
         else:
-            self.draft_target = TextTarget(
-                text="",
-                box=rect if centered else pdf.Rect(anchor, anchor),
+            self.draft_align = "left"
+            self.draft_target = _make_draft_target(
+                box=rect if has_box else pdf.Rect(anchor, anchor),
                 origin=anchor,
                 size=self.draft_size,
-                color=(0.1, 0.14, 0.2),
-                added=True,
-                font_name="MicrosoftYaHei",
                 direction=tuple(axis),
-                placement=rect if centered else None,
-                centered=centered,
+                placement=rect if has_box else None,
+                align="left",
             )
         self.set_mode("select")
         self._refresh_all()
@@ -824,52 +919,151 @@ class MainWindow(QMainWindow):
         if self.draft_target is None:
             self.set_mode("select")
             return
+        self.inspector.flush_pending()
+        font_override = None
+        warn_msg = ""
         try:
             sampled = edit_font(self.doc[self.page_no], source, text)
+            if sampled.path and Path(sampled.path).is_file():
+                font_override = sampled.path
         except Exception as exc:
-            self.status_label.setText(str(exc))
-            return
-        self.draft_size = source.size * source.size_ratio
-        self.draft_target = replace(
+            warn_msg = f"（字体自动回退系统字体：{exc}）"
+
+        sampled_size = max(1.0, min(250.0, source.size * source.size_ratio))
+        safe_opacity = source.opacity if (source.opacity is not None and source.opacity > 0.05) else 1.0
+        self.draft_size = sampled_size
+        candidate = replace(
             self.draft_target,
+            size=sampled_size,
             font_name=source.font_name,
-            font_override=sampled.path,
+            font_override=font_override,
             color=source.color,
             flags=source.flags,
-            opacity=source.opacity,
+            opacity=safe_opacity,
             letter_spacing=source.letter_spacing,
         )
+        # 若已有草稿文字且物理字体文件不含草稿字符，立即回退为 None 让引擎自动匹配系统字体
+        if self.draft_text.strip() and candidate.font_override is not None:
+            try:
+                edit_font(self.doc[self.page_no], candidate, self.draft_text)
+            except Exception:
+                candidate = replace(candidate, font_override=None)
+                warn_msg = "（原字体缺少当前输入字符，已自动回退系统字体）"
+        self.draft_target = candidate
         self.set_mode("select")
         self._refresh_all()
+        self.status_label.setText(f"已吸取格式：{sampled_size:.1f} pt{warn_msg}")
 
-    def _on_draft_changed(self, text: str, size: float):
+    def _on_draft_changed(self, text: str, size: float, font_override, color: tuple, align: str = "left"):
         self.draft_text = text
         self.draft_size = size
-        self._refresh_all()
+        self.draft_align = align if align in ("left", "center", "right") else "left"
+        if self.draft_target is not None:
+            updated = replace(self.draft_target, font_override=font_override, color=color)
+            self.draft_target = _with_align(updated, self.draft_align)
+        self._refresh_all(sync_inspector=False)
+
+    def _on_draft_moved(self, dx: float, dy: float):
+        if self.draft_target is None:
+            return
+        delta = pdf.Point(dx, dy)
+        new_origin = self.draft_target.origin + delta
+        new_box = self.draft_target.box + (dx, dy, dx, dy)
+        new_place = (
+            self.draft_target.placement + (dx, dy, dx, dy)
+            if self.draft_target.placement is not None
+            else None
+        )
+        self.draft_target = replace(
+            self.draft_target,
+            origin=new_origin,
+            box=new_box,
+            placement=new_place,
+        )
+        self._refresh_all(sync_inspector=False)
 
     def _prepare_draft_pair(self):
         if self.draft_target is None or not self.draft_text.strip():
             return None
-        target = replace(self.draft_target, size=self.draft_size)
+        safe_opacity = (
+            self.draft_target.opacity
+            if (self.draft_target.opacity is not None and self.draft_target.opacity > 0.05)
+            else 1.0
+        )
+        font_override = self.draft_target.font_override
+        if font_override is not None and not Path(font_override).is_file():
+            font_override = None
+        target = replace(
+            self.draft_target,
+            size=self.draft_size,
+            opacity=safe_opacity,
+            font_override=font_override,
+        )
+        target = _with_align(target, self.draft_align)
+        try:
+            match = edit_font(self.doc[self.page_no], target, self.draft_text)
+        except Exception as exc:
+            if target.font_override is not None:
+                target = replace(target, font_override=None)
+                try:
+                    match = edit_font(self.doc[self.page_no], target, self.draft_text)
+                    self.status_label.setText("所选字体缺少部分字符，已自动回退系统字体。")
+                except Exception as exc2:
+                    self.status_label.setText(f"草稿字体匹配失败：{exc2}")
+                    return None
+            else:
+                self.status_label.setText(f"草稿字体匹配失败：{exc}")
+                return None
+
+        lines = self.draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        max_w = max((match.font.text_length(line, fontsize=self.draft_size) for line in lines), default=1.0)
+        lines_cnt = max(1, len(lines))
+        axis = pdf.Point(*target.direction)
+        cross = pdf.Point(-axis.y, axis.x)
+        if not target.placement:
+            top = target.origin - cross * self.draft_size
+            bottom = target.origin + cross * (self.draft_size * (0.28 + max(0, lines_cnt - 1) * 1.28))
+            target.quad = pdf.Quad(top, top + axis * max(1.0, max_w), bottom, bottom + axis * max(1.0, max_w))
+            target.box = target.quad.rect
+        else:
+            target.box = target.placement
         return target, self.draft_text
 
     def _commit_draft(self):
+        self.inspector.flush_pending()
+        if self.draft_target is None:
+            return False
+        if not self.draft_text.strip():
+            self.status_label.setText("请先在右侧输入要放置的文字内容。")
+            return False
         pair = self._prepare_draft_pair()
         if not pair:
-            self.status_label.setText("请先在右侧输入要放置的文字内容。")
-            return
+            return False
         idx = min(self.edits.get(self.page_no, {}), default=0)
         idx = min(idx, 0) - 1
+        saved_draft_target = self.draft_target
+        saved_draft_text = self.draft_text
+        saved_draft_align = self.draft_align
         self.draft_target = None
         self.draft_text = ""
+        self.draft_align = "left"
         if self.commit_text_changes([(self.page_no, idx, *pair)]):
             self.selected_index = idx
             self._refresh_all()
             self.status_label.setText("新文字已放置。")
+            return True
+        else:
+            self.draft_target = saved_draft_target
+            self.draft_text = saved_draft_text
+            self.draft_align = saved_draft_align
+            self._refresh_all()
+            return False
 
     def _cancel_draft(self):
+        self.inspector.cancel_pending()
         self.draft_target = None
         self.draft_text = ""
+        self.draft_align = "left"
         self.set_mode("select")
         self._refresh_all()
 
@@ -997,6 +1191,7 @@ class MainWindow(QMainWindow):
 
     # -------------------- 页面管理（旋转/删页/调序/合并/拆分） --------------------
     def _bake_before_structural_change(self):
+        self.inspector.flush_pending()
         if self.edits or self.image_edits or self.masks or self.inserted_images:
             bake_to_doc(self.doc, self.edits, self.image_edits, self.masks, self.inserted_images)
             self.edits.clear()
@@ -1013,7 +1208,8 @@ class MainWindow(QMainWindow):
         p = self.doc[page_no]
         p.set_rotation((p.rotation + delta) % 360)
         self._push_history(before)
-        self.thumb_panel.load_document(self.doc, self.page_no)
+        self.thumb_panel.refresh_page(self.doc, page_no)
+        self._reset_search_dialog()
         self._refresh_all()
         self.status_label.setText(f"已旋转第 {page_no + 1} 页。")
 
@@ -1031,6 +1227,7 @@ class MainWindow(QMainWindow):
         self.page_no = dst
         self._push_history(before)
         self.thumb_panel.load_document(self.doc, self.page_no)
+        self._reset_search_dialog()
         self._refresh_all()
         self.status_label.setText(f"已调整页序至第 {dst + 1} 页。")
 
@@ -1045,28 +1242,34 @@ class MainWindow(QMainWindow):
         self.page_no = min(self.page_no, self.doc.page_count - 1)
         self._push_history(before)
         self.thumb_panel.load_document(self.doc, self.page_no)
+        self._reset_search_dialog()
         self._refresh_all()
         self.status_label.setText("已删除指定页面。")
 
-    def merge_pdf(self):
+    def merge_pdf(self, after_page: int | None = None):
         if not self.doc:
             return
-        other_path, _ = QFileDialog.getOpenFileName(self, "选择要合并追加的 PDF", "", "PDF 文件 (*.pdf)")
+        other_path, _ = QFileDialog.getOpenFileName(self, "选择要合并插入的 PDF", "", "PDF 文件 (*.pdf)")
         if not other_path:
             return
         before = self._snapshot(include_doc=True)
         try:
             self._bake_before_structural_change()
             with pdf.open(other_path) as other:
-                self.doc.insert_pdf(other)
+                if after_page is not None and 0 <= after_page < self.doc.page_count:
+                    self.doc.insert_pdf(other, start_at=after_page + 1)
+                else:
+                    self.doc.insert_pdf(other)
         except Exception as exc:
             self._restore_snapshot(before)
             QMessageBox.critical(self, "合并失败", str(exc))
             return
         self._push_history(before)
         self.thumb_panel.load_document(self.doc, self.page_no)
+        self._reset_search_dialog()
         self._refresh_all()
-        self.status_label.setText(f"已合并 {Path(other_path).name}。")
+        pos_desc = f"第 {after_page + 1} 页之后" if after_page is not None else "文档末尾"
+        self.status_label.setText(f"已在{pos_desc}合并 {Path(other_path).name}。")
 
     def split_page(self, page_no: int):
         if not self.doc or not self.source_path:
@@ -1085,20 +1288,20 @@ class MainWindow(QMainWindow):
 
     # -------------------- 导出 / 转换 / 查找 / 视图控制 --------------------
     def export_single_image(self, page_no: int):
-        self.page_no = page_no
-        self.export_images()
+        self.export_images(target_page=page_no)
 
-    def export_images(self):
+    def export_images(self, target_page: int | None = None):
         if not self.doc or not self.source_path:
             return
-        dlg = ExportImagesDialog(self.page_no, self.doc.page_count, self)
+        pno = self.page_no if target_page is None else target_page
+        dlg = ExportImagesDialog(pno, self.doc.page_count, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         out_dir = QFileDialog.getExistingDirectory(self, "选择图片导出目录", str(self.source_path.parent))
         if not out_dir:
             return
         scope = dlg.scope_combo.currentData()
-        pages = [self.page_no] if scope == "current" else list(range(self.doc.page_count))
+        pages = [pno] if scope == "current" else list(range(self.doc.page_count))
         fmt = dlg.fmt_combo.currentData()
         dpi = dlg.dpi_combo.currentData()
         try:
@@ -1136,6 +1339,15 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, "打开转换结果", f"已生成 {dlg.last_output.name}，是否立即打开编辑？") == QMessageBox.StandardButton.Yes:
                 self.open_file(dlg.last_output)
 
+    def _reset_search_dialog(self):
+        if self.search_dialog is not None:
+            self.search_dialog.reset_results()
+
+    def clear_search_highlight(self):
+        if self.canvas_view.paper.search_highlight is not None:
+            self.canvas_view.paper.search_highlight = None
+            self.canvas_view.paper.update()
+
     def show_search(self):
         if not self.doc:
             return
@@ -1144,8 +1356,12 @@ class MainWindow(QMainWindow):
         self.search_dialog.show()
         self.search_dialog.raise_()
         self.search_dialog.activateWindow()
+        self.search_dialog.query_edit.setFocus()
+        self.search_dialog.query_edit.selectAll()
 
     def find_text(self, pattern):
+        if not self.doc:
+            return
         for pno in range(self.doc.page_count):
             for idx, target, text in self._text_items(pno):
                 if target.deleted:
@@ -1155,20 +1371,25 @@ class MainWindow(QMainWindow):
                     yield pno, idx, target, text, cnt
 
     def show_search_hit(self, page_no: int, target: TextTarget):
+        if not self.doc or not (0 <= page_no < self.doc.page_count):
+            return
         if page_no != self.page_no:
             self.go_to_page(page_no)
         dx, dy = target.offset
         hl = target.box + (dx, dy, dx, dy)
         self.canvas_view.paper.search_highlight = hl
         self.canvas_view.paper.update()
-        box = hl * self.doc[page_no].rotation_matrix
-        self.canvas_view.scroll_to_page_point((box.tl + box.br) / 2)
+        self.canvas_view.scroll_to_page_point((hl.tl + hl.br) / 2)
 
     def go_to_page(self, page_no: int):
         if not self.doc or not (0 <= page_no < self.doc.page_count):
             return
+        self.inspector.flush_pending()
         self.page_no = page_no
         self.selected_index = None
+        self.draft_target = None
+        self.draft_text = ""
+        self.draft_align = "left"
         self.canvas_view.paper.search_highlight = None
         self._refresh_all()
 

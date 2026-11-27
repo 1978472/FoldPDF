@@ -24,7 +24,10 @@ class Match:
     path: Path | None = None
 
     def covers(self, text):
-        return all(self.font.has_glyph(ord(char), fallback=False) for char in text)
+        return all(
+            (char.isspace() or ord(char) < 32 or self.font.has_glyph(ord(char), fallback=False))
+            for char in text
+        )
 
 
 BASE_FONTS = {
@@ -78,38 +81,47 @@ def builtin_font(code):
 
 
 def embedded_font(doc, page, xref, original_name, text):
-    raw = doc.extract_font(xref)[3]
-    if not raw:
-        return None
-    font = pdf.Font(fontbuffer=raw)
-    if all(font.has_glyph(ord(char), fallback=False) for char in text):
-        return font
-
-    # Some CID subsets keep glyph outlines but omit the Unicode cmap.
-    # Recover mappings only for glyphs that MuPDF decoded from this page.
-    from fontTools.ttLib import TTFont
-    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable, table__c_m_a_p
-
-    with TTFont(io.BytesIO(raw)) as subset:
-        order = subset.getGlyphOrder()
-        cmap = dict(subset.getBestCmap() or {})
-        for trace in page.get_texttrace():
-            if normalize(trace["font"]) != normalize(original_name):
-                continue
-            for codepoint, glyph, _, _ in trace["chars"]:
-                if 0 < glyph < len(order) and 0 < codepoint <= 0x10FFFF and codepoint != 0xFFFD:
-                    cmap.setdefault(codepoint, order[glyph])
-        if not all(ord(char) in cmap for char in text):
+    try:
+        raw = doc.extract_font(xref)[3]
+        if not raw:
             return None
-        subset["cmap"] = table__c_m_a_p("cmap")
-        subset["cmap"].tableVersion = 0
-        mapping = CmapSubtable.newSubtable(12)
-        mapping.platformID, mapping.platEncID, mapping.language = 3, 10, 0
-        mapping.cmap = cmap
-        subset["cmap"].tables = [mapping]
-        rebuilt = io.BytesIO()
-        subset.save(rebuilt)
-        return pdf.Font(fontbuffer=rebuilt.getvalue())
+        font = pdf.Font(fontbuffer=raw)
+        if all(
+            (char.isspace() or ord(char) < 32 or font.has_glyph(ord(char), fallback=False))
+            for char in text
+        ):
+            return font
+
+        # Some CID subsets keep glyph outlines but omit the Unicode cmap.
+        # Recover mappings only for glyphs that MuPDF decoded from this page.
+        from fontTools.ttLib import TTFont
+        from fontTools.ttLib.tables._c_m_a_p import CmapSubtable, table__c_m_a_p
+
+        with TTFont(io.BytesIO(raw)) as subset:
+            order = subset.getGlyphOrder()
+            cmap = dict(subset.getBestCmap() or {})
+            for trace in page.get_texttrace():
+                if normalize(trace["font"]) != normalize(original_name):
+                    continue
+                for codepoint, glyph, _, _ in trace["chars"]:
+                    if 0 < glyph < len(order) and 0 < codepoint <= 0x10FFFF and codepoint != 0xFFFD:
+                        cmap.setdefault(codepoint, order[glyph])
+            if not all(
+                (char.isspace() or ord(char) < 32 or ord(char) in cmap)
+                for char in text
+            ):
+                return None
+            subset["cmap"] = table__c_m_a_p("cmap")
+            subset["cmap"].tableVersion = 0
+            mapping = CmapSubtable.newSubtable(12)
+            mapping.platformID, mapping.platEncID, mapping.language = 3, 10, 0
+            mapping.cmap = cmap
+            subset["cmap"].tables = [mapping]
+            rebuilt = io.BytesIO()
+            subset.save(rebuilt)
+            return pdf.Font(fontbuffer=rebuilt.getvalue())
+    except Exception:
+        return None
 
 
 def fallback_files(target):
@@ -139,7 +151,11 @@ def estimate_scan_face(page, target, font_dir):
         ink = ink.crop(box)
         return ink.resize((180, 30)), ink.width / ink.height
 
-    original = page.get_pixmap(matrix=pdf.Matrix(3, 3), colorspace=pdf.csGRAY, clip=target.box)
+    original = page.get_pixmap(
+        matrix=pdf.Matrix(3, 3),
+        colorspace=pdf.csGRAY,
+        clip=target.box * page.rotation_matrix,
+    )
     ref = features(original)
     if ref is None or len(target.text.strip()) < 2:
         return None
@@ -195,7 +211,7 @@ def choose_font(page, target, text, font_dir):
                         candidate = Match(f"embedded:{xref}:{text}", base, font, "嵌入字体")
                         if candidate.covers(text):
                             return candidate
-                except (RuntimeError, ValueError, OSError, KeyError, ImportError):
+                except Exception:
                     continue
     for filename in fallback_files(target):
         path = font_dir / filename

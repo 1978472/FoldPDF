@@ -23,7 +23,7 @@ class ThumbnailPanel(QFrame):
     rotate_requested = Signal(int, int)  # page_no, angle_delta
     move_requested = Signal(int, int)    # page_no, step (-1 or +1)
     delete_requested = Signal(int)
-    merge_requested = Signal()
+    merge_requested = Signal(int)        # after_page_no
     split_requested = Signal(int)
     export_image_requested = Signal(int)
 
@@ -67,16 +67,9 @@ class ThumbnailPanel(QFrame):
             self._suppress = False
             return
 
+        dpr = max(1.0, self.devicePixelRatioF())
         for idx in range(doc.page_count):
-            page = doc[idx]
-            scale = min(148.0 / max(1.0, page.rect.width), 196.0 / max(1.0, page.rect.height))
-            pix = page.get_pixmap(matrix=pdf.Matrix(scale * 1.5, scale * 1.5), alpha=False)
-            qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
-            pm = QPixmap.fromImage(qimg)
-            pm.setDevicePixelRatio(1.5)
-            icon = QIcon()
-            icon.addPixmap(pm, QIcon.Mode.Normal, QIcon.State.Off)
-            icon.addPixmap(pm, QIcon.Mode.Selected, QIcon.State.Off)
+            icon = self._render_page_icon(doc[idx], dpr)
             item = QListWidgetItem(icon, f"第 {idx + 1} 页")
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.thumb_list.addItem(item)
@@ -99,6 +92,24 @@ class ThumbnailPanel(QFrame):
             empty_node.setDisabled(True)
 
         self._suppress = False
+
+    def _render_page_icon(self, page: pdf.Page, dpr: float) -> QIcon:
+        scale = min(148.0 / max(1.0, page.rect.width), 196.0 / max(1.0, page.rect.height))
+        pix = page.get_pixmap(matrix=pdf.Matrix(scale * dpr, scale * dpr), alpha=False)
+        qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+        pm = QPixmap.fromImage(qimg)
+        pm.setDevicePixelRatio(dpr)
+        icon = QIcon()
+        icon.addPixmap(pm, QIcon.Mode.Normal, QIcon.State.Off)
+        icon.addPixmap(pm, QIcon.Mode.Selected, QIcon.State.Off)
+        return icon
+
+    def refresh_page(self, doc: pdf.Document | None, page_no: int):
+        if not doc or not (0 <= page_no < doc.page_count) or not (0 <= page_no < self.thumb_list.count()):
+            return
+        item = self.thumb_list.item(page_no)
+        if item is not None:
+            item.setIcon(self._render_page_icon(doc[page_no], max(1.0, self.devicePixelRatioF())))
 
     def select_page(self, page_no: int):
         if 0 <= page_no < self.thumb_list.count() and self.thumb_list.currentRow() != page_no:
@@ -143,7 +154,7 @@ class ThumbnailPanel(QFrame):
         menu.addSeparator()
 
         act_merge = QAction("在此后合并其他 PDF…", self)
-        act_merge.triggered.connect(self.merge_requested.emit)
+        act_merge.triggered.connect(lambda: self.merge_requested.emit(row))
         act_split = QAction("单独导出此页为 PDF…", self)
         act_split.triggered.connect(lambda: self.split_requested.emit(row))
         act_img = QAction("导出此页为高清图片…", self)

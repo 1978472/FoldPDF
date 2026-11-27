@@ -44,7 +44,7 @@ try {
                 [pscustomobject]@{ Text = $line.Text; Box = @($x0, $y0, $x1, $y1) }
             }
         )
-        ConvertTo-Json -InputObject $lines -Compress | Set-Content -LiteralPath $ResultPath -Encoding UTF8
+        ConvertTo-Json -InputObject $lines -Depth 4 -Compress | Set-Content -LiteralPath $ResultPath -Encoding UTF8
     } finally {
         $bitmap.Dispose()
     }
